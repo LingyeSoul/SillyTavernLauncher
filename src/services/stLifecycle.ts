@@ -19,7 +19,9 @@
  *      不再 spawn 即成即报「✓ 启动成功」；存活过窗口的晚退另给归因日志。
  * - git pull --rebase --autostash；package-lock 冲突恢复 ≤2 重试；
  *   _with_callback 变体追加 npm cache clean --force + node_modules 重装重试 ≤2。
- * - 启动命令 "<node>" server.js [--max-old-space-size=4096] [校验过的自定义参数]，
+ * - 启动命令 "<node>" [--max-old-space-size=4096] server.js [校验过的自定义参数]，
+ *   注意 V8 旗标必须在脚本路径之前——写在 server.js 之后会被 Node 当作脚本参数
+ *   透传（2026-11-24 用户报障：开关开了仍 OOM，堆上限停在默认值）；
  *   cwd=SillyTavern/，env=NODE_ENV=production + PATH 前置 + FORCE_COLOR=1。
  * - 镜像管理：env/etc/gitconfig（或 ~/.gitconfig_internal）的
  *   url.<mirror>.insteadOf 改写，保持 ST remote 指向官方 GitHub。
@@ -184,8 +186,11 @@ export function buildStStartCommand(options: {
    */
   embedded?: boolean
 }): string {
-  let command = `"${options.nodeExe}" server.js`
+  // V8 旗标必须位于脚本路径之前：`node server.js --max-old-space-size=4096` 中
+  // Node 只解析 server.js 之前的选项，之后的一律进 process.argv（开关形同虚设）。
+  let command = `"${options.nodeExe}"`
   if (options.useOptimizeArgs && !options.embedded) command += ' --max-old-space-size=4096'
+  command += ' server.js'
   const customArgs = (options.customArgs ?? '').trim()
   if (customArgs) command += ` ${customArgs}`
   return command

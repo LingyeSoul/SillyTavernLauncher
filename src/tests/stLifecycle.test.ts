@@ -325,10 +325,10 @@ describe('命令构造（纯函数）', () => {
     expect(buildGitPullCommand('C:/fake/git.exe')).toBe('"C:/fake/git.exe" pull --rebase --autostash')
   })
 
-  it('start 命令：优化参数与自定义参数拼装', () => {
+  it('start 命令：优化参数置于脚本路径之前（Node 只解析 server.js 前的 V8 旗标）+ 自定义参数拼装', () => {
     expect(buildStStartCommand({ nodeExe: 'C:/fake/node.exe' })).toBe('"C:/fake/node.exe" server.js')
     expect(buildStStartCommand({ nodeExe: 'C:/fake/node.exe', useOptimizeArgs: true })).toBe(
-      '"C:/fake/node.exe" server.js --max-old-space-size=4096',
+      '"C:/fake/node.exe" --max-old-space-size=4096 server.js',
     )
     expect(
       buildStStartCommand({
@@ -336,7 +336,7 @@ describe('命令构造（纯函数）', () => {
         useOptimizeArgs: true,
         customArgs: '--port 8000 --ssl false',
       }),
-    ).toBe('"C:/fake/node.exe" server.js --max-old-space-size=4096 --port 8000 --ssl false')
+    ).toBe('"C:/fake/node.exe" --max-old-space-size=4096 server.js --port 8000 --ssl false')
   })
 
   it('start 命令 embedded：D7 跳过 --max-old-space-size（Bun/JSC 不识别 V8 旗标）', () => {
@@ -574,7 +574,7 @@ describe('startSt（← start_sillytavern）', () => {
     })
     await lifecycle.startSt()
     expect(harness.calls[0]?.command).toBe(
-      '"C:/fake/node.exe" server.js --max-old-space-size=4096 --port 8000',
+      '"C:/fake/node.exe" --max-old-space-size=4096 server.js --port 8000',
     )
   })
 
@@ -969,7 +969,7 @@ describe('embedded 模式（设计计划 §6/D2/D7）', () => {
       deps: optHarness.deps,
     }).startSt()
     expect(optHarness.calls[0]?.command).toBe(
-      `"${join(root, 'env', 'node.exe')}" server.js --max-old-space-size=4096`,
+      `"${join(root, 'env', 'node.exe')}" --max-old-space-size=4096 server.js`,
     )
   })
 })
