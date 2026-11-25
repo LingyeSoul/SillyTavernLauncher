@@ -23,9 +23,11 @@ import { basename, dirname, join } from 'node:path'
 import {
   checkout as isoCheckout,
   clone as isoClone,
+  currentBranch as isoCurrentBranch,
   fastForward as isoFastForward,
   fetch as isoFetch,
   getConfig as isoGetConfig,
+  isDescendent as isoIsDescendent,
   listFiles as isoListFiles,
   listTags as isoListTags,
   log as isoLog,
@@ -55,7 +57,7 @@ import { TAG_NAME_RE, VERSION_TAG_RE, normalizeVersion, versionGte1130 } from '.
 import { compareVersions } from './env'
 import { errMsg, logError } from './errorLog'
 import { activeMirrorHost, applyMirrorPrefix } from './mirrors'
-import type { BoolMessage, TagsResult } from './types'
+import type { BoolMessage, RepoUpdateStatus, TagsResult } from './types'
 
 // ---------------------------------------------------------------------------
 // fetch 桥接 http 插件（F5/F6：进程内 Git 的唯一 TLS 通道）
@@ -601,6 +603,180 @@ export class IsoGitOps implements StRepoOps {
         logError(`[isoGit] fetch 失败: ${message}`)
         this.log(`Git抓取失败: ${message}`)
         return { ok: false, message, exitCode: 1 }
+      }
+    })
+  }
+
+  /**
+   * 通用仓库（客户端扩展 / 服务端插件）远端跟踪分支解析：
+   * branch.<name>.merge + branch.<name>.remote 优先，缺省回落 origin/<当前分支>
+   * （git clone 默认配置语义）。detached HEAD / 读取失败 → null。
+   */
+  private async resolveRepoUpstream(
+    dir: string,
+  ): Promise<{ branch: string; remote: string; remoteRef: string } | null> {
+    let branch = ''
+    try {
+      const current: unknown = await isoCurrentBranch({ fs: nodeFs, dir })
+      if (typeof current === 'string') branch = current
+    } catch (err) {
+      logError(`[isoGit] 读取当前分支失败: ${errMsg(err)}`)
+      return null
+    }
+    if (branch.length === 0) return null
+    let remote = 'origin'
+    let remoteBranch = branch
+    try {
+      const configuredRemote = await isoGetConfig({
+        fs: nodeFs,
+        dir,
+        path: `branch.${branch}.remote`,
+      })
+      if (typeof configuredRemote === 'string' && configuredRemote.length > 0) {
+        remote = configuredRemote
+      }
+      const mergeRef = await isoGetConfig({ fs: nodeFs, dir, path: `branch.${branch}.merge` })
+      if (typeof mergeRef === 'string' && mergeRef.startsWith('refs/heads/')) {
+        remoteBranch = mergeRef.slice('refs/heads/'.length)
+      }
+    } catch {
+      // 未配置 upstream：按 clone 默认的 origin/<branch> 语义继续
+    }
+    return { branch, remote, remoteRef: `refs/remotes/${remote}/${remoteBranch}` }
+  }
+
+  /** 通用仓库（扩展/服务端插件）更新检查：fetch → 比较远端跟踪分支与本地 HEAD */
+  async checkRepoUpdate(dir: string): Promise<RepoUpdateStatus> {
+    if (!existsSync(join(dir, '.git'))) {
+      return {
+        state: 'not-git',
+        message: '非 Git 安装，无法检查更新',
+        currentCommit: null,
+        remoteCommit: null,
+      }
+    }
+    const fetched = await this.fetchOrigin(dir)
+    if (!fetched.ok) {
+      return {
+        state: 'failed',
+        message: `抓取远端失败: ${fetched.message}`,
+        currentCommit: null,
+        remoteCommit: null,
+      }
+    }
+    const upstream = await this.resolveRepoUpstream(dir)
+    if (!upstream) {
+      return {
+        state: 'failed',
+        message: '无法确定当前分支（detached HEAD 或无 upstream）',
+        currentCommit: null,
+        remoteCommit: null,
+      }
+    }
+    let local: string | null = null
+    let remote: string | null = null
+    try {
+      local = await isoResolveRef({ fs: nodeFs, dir, ref: 'HEAD' })
+    } catch (err) {
+      logError(`[isoGit] 读取 HEAD 失败: ${errMsg(err)}`)
+    }
+    try {
+      remote = await isoResolveRef({ fs: nodeFs, dir, ref: upstream.remoteRef })
+    } catch (err) {
+      logError(`[isoGit] 读取 ${upstream.remoteRef} 失败: ${errMsg(err)}`)
+    }
+    if (!local || !remote) {
+      return {
+        state: 'failed',
+        message: `无法读取提交（${upstream.remoteRef}）`,
+        currentCommit: local,
+        remoteCommit: remote,
+      }
+    }
+    if (local === remote) {
+      return { state: 'up-to-date', message: '已是最新版本', currentCommit: local, remoteCommit: remote }
+    }
+    try {
+      if (await isoIsDescendent({ fs: nodeFs, dir, oid: remote, ancestor: local, depth: -1 })) {
+        return {
+          state: 'update-available',
+          message: `发现新版本（${remote.slice(0, 7)}）`,
+          currentCommit: local,
+          remoteCommit: remote,
+        }
+      }
+      if (await isoIsDescendent({ fs: nodeFs, dir, oid: local, ancestor: remote, depth: -1 })) {
+        return {
+          state: 'local-ahead',
+          message: '本地版本领先于远端',
+          currentCommit: local,
+          remoteCommit: remote,
+        }
+      }
+    } catch (err) {
+      return {
+        state: 'failed',
+        message: `比较提交历史失败: ${errMsg(err)}`,
+        currentCommit: local,
+        remoteCommit: remote,
+      }
+    }
+    return {
+      state: 'diverged',
+      message: '本地与远端提交历史已分叉，无法自动更新',
+      currentCommit: local,
+      remoteCommit: remote,
+    }
+  }
+
+  /** 通用仓库快进更新：脏工作区拒绝（不覆盖用户修改），非快进失败即回报 */
+  async pullRepoUpdate(dir: string): Promise<BoolMessage> {
+    if (!existsSync(join(dir, '.git'))) {
+      return { ok: false, message: '非 Git 安装，无法更新' }
+    }
+    return withIsoCache(async () => {
+      let porcelain = ''
+      try {
+        porcelain = await this.statusPorcelain(dir)
+      } catch (err) {
+        const message = errMsg(err)
+        logError(`[isoGit] 读取通用仓库工作区状态失败: ${message}`)
+        return { ok: false, message: `读取工作区状态失败: ${message}` }
+      }
+      const dirty = porcelain.split('\n').filter((line) => line.trim() && !line.startsWith('?? '))
+      if (dirty.length > 0) {
+        return { ok: false, message: `存在 ${dirty.length} 个本地修改文件，已中止更新` }
+      }
+      const upstream = await this.resolveRepoUpstream(dir)
+      if (!upstream) return { ok: false, message: '无法确定当前分支（detached HEAD）' }
+      let url: string
+      try {
+        url = await this.resolveFetchUrl(dir)
+      } catch (err) {
+        return { ok: false, message: errMsg(err) }
+      }
+      const before = await this.currentCommit(dir)
+      try {
+        await isoFastForward({
+          fs: nodeFs,
+          http: this.http,
+          dir,
+          ref: upstream.branch,
+          remote: upstream.remote,
+          url,
+          onProgress: this.progressLogger(),
+          cache: isoReadCache,
+        })
+      } catch (err) {
+        const message = errMsg(err)
+        logError(`[isoGit] 通用仓库快进失败: ${message}`)
+        return { ok: false, message: `更新失败: ${message}` }
+      }
+      const after = await this.currentCommit(dir)
+      if (before === after) return { ok: true, message: '已是最新版本' }
+      return {
+        ok: true,
+        message: `更新成功（${before?.slice(0, 7) ?? '未知'} → ${after?.slice(0, 7) ?? '未知'}）`,
       }
     })
   }

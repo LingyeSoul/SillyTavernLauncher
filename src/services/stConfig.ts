@@ -75,6 +75,8 @@ export class StConfig {
   hostWhitelistHosts: string[] = ['localhost', '127.0.0.1', '[::1]']
   whitelistMode = true
   enableForwardedWhitelist = true
+  /** 服务端插件总开关（config.yaml enableServerPlugins；false 时 plugins/ 不加载） */
+  enableServerPlugins = false
   whitelistIps: string[] = ['::1', '127.0.0.1']
   unifiedWhitelist = false
   privateAddressWhitelistEnabled = false
@@ -125,6 +127,7 @@ export class StConfig {
       ])
       this.whitelistMode = boolAt(root, 'whitelistMode', true)
       this.enableForwardedWhitelist = boolAt(root, 'enableForwardedWhitelist', true)
+      this.enableServerPlugins = boolAt(root, 'enableServerPlugins', false)
       this.whitelistIps = stringArrayAt(root, 'whitelist', ['::1', '127.0.0.1'])
       this.unifiedWhitelist = boolAt(root, 'unifiedWhitelist', false)
 
@@ -202,6 +205,7 @@ export class StConfig {
 
       doc.set('whitelistMode', this.whitelistMode)
       doc.set('enableForwardedWhitelist', this.enableForwardedWhitelist)
+      doc.set('enableServerPlugins', this.enableServerPlugins)
       doc.set('whitelist', this.whitelistIps)
       doc.set('unifiedWhitelist', this.unifiedWhitelist)
 
@@ -229,6 +233,12 @@ export class StConfig {
       logError(`配置保存失败: ${errMsg(err)}`)
       return false
     }
+  }
+
+  /** 服务端插件总开关（config.yaml enableServerPlugins）：保存失败必须可被调用方感知 */
+  setServerPluginsEnabled(enabled: boolean): boolean {
+    this.enableServerPlugins = enabled
+    return this.save()
   }
 
   /** ← _get_subnet_from_ip：IPv4 → a.b.c.*，IPv6 → x:y::* */
@@ -470,6 +480,7 @@ export class StConfig {
       },
       whitelistMode: this.whitelistMode,
       enableForwardedWhitelist: this.enableForwardedWhitelist,
+      enableServerPlugins: this.enableServerPlugins,
       whitelist: [...this.whitelistIps],
       unifiedWhitelist: this.unifiedWhitelist,
       privateAddressWhitelist: {

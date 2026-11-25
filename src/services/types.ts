@@ -81,6 +81,28 @@ export interface TagsResult {
   message: string
 }
 
+/**
+ * 仓库更新检查状态（客户端扩展 / 服务端插件共用）：
+ * spawn 侧（git.ts / extensions GitRunner）与 embedded 侧（isoGit）双实现同契约，
+ * 由 UI 直接映射徽标文案，服务层不得产出未列出的状态。
+ */
+export type RepoUpdateState =
+  | 'update-available'
+  | 'up-to-date'
+  | 'local-ahead'
+  | 'diverged'
+  | 'not-git'
+  | 'failed'
+
+export interface RepoUpdateStatus {
+  state: RepoUpdateState
+  message: string
+  /** 本地 HEAD commit（7 位短哈希由展示层裁剪）；非 Git/失败路径为 null */
+  currentCommit: string | null
+  /** 远端跟踪分支 commit；非 Git/失败路径为 null */
+  remoteCommit: string | null
+}
+
 /** ← st/config.py stcfg 托管的 SillyTavern config.yaml 字段视图 */
 export interface StConfigShape {
   listen: boolean
@@ -89,6 +111,8 @@ export interface StConfigShape {
   hostWhitelist: { enabled: boolean; scan: boolean; hosts: string[] }
   whitelistMode: boolean
   enableForwardedWhitelist: boolean
+  /** SillyTavern config.yaml：服务端插件总开关（plugins/ 目录加载前置条件） */
+  enableServerPlugins: boolean
   whitelist: string[]
   unifiedWhitelist: boolean
   privateAddressWhitelist: {

@@ -8,7 +8,7 @@
 import { create } from 'zustand'
 import { dur } from '../theme'
 import { getConfigStore } from '../services/configStore'
-import type { ExtensionInfo } from '../services/extensions'
+import type { ExtensionInfo, InstallTarget, ServerPluginInfo } from '../services/extensions'
 
 export type ViewId = 'terminal' | 'version' | 'sync' | 'extensions' | 'settings' | 'about'
 
@@ -71,9 +71,10 @@ export type DialogDescriptor =
       date: string
       tagName: string
     }
-  | { kind: 'gitInstall' }
-  | { kind: 'zipInstall' }
+  | { kind: 'gitInstall'; target: InstallTarget }
+  | { kind: 'zipInstall'; target: InstallTarget }
   | { kind: 'deleteExtension'; ext: ExtensionInfo }
+  | { kind: 'deleteServerPlugin'; plugin: ServerPluginInfo }
   /** 镜像源设置（2026-09-21 镜像增强：测速 + 手动选定 + 自动选优开关） */
   | { kind: 'mirrorSettings' }
 

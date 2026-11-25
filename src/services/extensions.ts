@@ -30,6 +30,7 @@ import { basename, dirname, join, resolve, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { unzipSync } from 'fflate'
 import { getConfigStore, type EnvMode } from './configStore'
+import { StConfig, getStConfig } from './stConfig'
 import { checkStInstalled } from './env'
 import { logError } from './errorLog'
 import { resolveGitExecutable } from './git'
@@ -45,13 +46,17 @@ import {
 } from './mirrors'
 import { isDirSync, realpathBestEffort } from './atomicFs'
 import { spawnAsync } from './runtime'
-import type { BoolMessage } from './types'
+import type { BoolMessage, RepoUpdateStatus } from './types'
+
+export type { RepoUpdateState, RepoUpdateStatus } from './types'
 
 // ---------------------------------------------------------------------------
 // 类型（← ExtensionType / ExtensionInfo）
 // ---------------------------------------------------------------------------
 
 export type ExtensionType = 'global' | 'user'
+/** 安装落点：全局/用户客户端扩展，或服务端插件（SillyTavern/plugins） */
+export type InstallTarget = ExtensionType | 'server'
 
 export interface ExtensionManifest {
   display_name?: string
@@ -66,38 +71,51 @@ export interface ExtensionInfo {
   manifest: ExtensionManifest | null
   isValid: boolean
   errorMsg: string
+  /** 是否为 Git 检出（扫描时探测 .git；false = ZIP/手工安装，无更新来源） */
+  isGitRepo?: boolean
 }
 
-function displayNameOf(ext: ExtensionInfo): string {
-  return typeof ext.manifest?.display_name === 'string'
-    ? ext.manifest.display_name
-    : ext.name
-}
-
-function versionOf(ext: ExtensionInfo): string {
-  return typeof ext.manifest?.version === 'string' ? ext.manifest.version : '未知'
-}
-
-function descriptionOf(ext: ExtensionInfo): string {
-  return typeof ext.manifest?.description === 'string' ? ext.manifest.description : ''
-}
-
-function authorOf(ext: ExtensionInfo): string {
-  return typeof ext.manifest?.author === 'string' ? ext.manifest.author : '未知'
+/** 服务端插件条目（SillyTavern/plugins 下的目录或单个 .js/.cjs/.mjs 文件） */
+export interface ServerPluginInfo {
+  name: string
+  path: string
+  entryType: 'directory' | 'file'
+  manifest: ExtensionManifest | null
+  isValid: boolean
+  errorMsg: string
+  isGitRepo: boolean
 }
 
 /** 派生展示字段（← ExtensionInfo @property display_name/version/...） */
-export function extensionDisplayFields(ext: ExtensionInfo): {
+export function extensionDisplayFields(ext: {
+  name: string
+  manifest: ExtensionManifest | null
+}): {
   displayName: string
   version: string
   description: string
   author: string
 } {
+  const author = ext.manifest?.author
+  let authorName = '未知'
+  if (typeof author === 'string') {
+    authorName = author
+  } else if (
+    typeof author === 'object' &&
+    author !== null &&
+    'name' in author &&
+    typeof author.name === 'string' &&
+    author.name.length > 0
+  ) {
+    // package.json 的 author 常为 { name, email } 对象（服务端插件）
+    authorName = author.name
+  }
   return {
-    displayName: displayNameOf(ext),
-    version: versionOf(ext),
-    description: descriptionOf(ext),
-    author: authorOf(ext),
+    displayName:
+      typeof ext.manifest?.display_name === 'string' ? ext.manifest.display_name : ext.name,
+    version: typeof ext.manifest?.version === 'string' ? ext.manifest.version : '未知',
+    description: typeof ext.manifest?.description === 'string' ? ext.manifest.description : '',
+    author: authorName,
   }
 }
 
@@ -107,8 +125,18 @@ export function extensionDisplayFields(ext: ExtensionInfo): {
 
 export const GLOBAL_EXT_DIR = 'SillyTavern/public/scripts/extensions/third-party'
 export const USER_EXT_DIR = 'SillyTavern/data/default-user/extensions'
+/** 服务端插件目录（SillyTavern 启动时加载：目录包或单个 .js/.cjs/.mjs） */
+export const SERVER_PLUGIN_DIR = 'SillyTavern/plugins'
 /** ← EXTENSION_NAME_RE */
 export const EXTENSION_NAME_RE = /^[A-Za-z0-9_-]+$/
+/** 服务端插件名：允许点（.js / package 风格目录），仍拒绝路径分隔符与 .. */
+export const SERVER_PLUGIN_NAME_RE = /^[A-Za-z0-9._-]+$/
+/** plugins/ 根下的非插件文件（ST 自身包标记 / 占位符），不得出现在列表或删除目标里 */
+export const SERVER_PLUGIN_RESERVED_NAMES: Readonly<Record<string, true>> = {
+  '.gitkeep': true,
+  'package.json': true,
+  'package-lock.json': true,
+}
 
 export class ExtensionNameError extends Error {}
 export class ExtensionPathError extends Error {}
@@ -118,6 +146,20 @@ export function validateExtensionName(name: string): string {
   const normalized = name.trim()
   if (!normalized || !EXTENSION_NAME_RE.test(normalized)) {
     throw new ExtensionNameError('扩展名称只能包含字母、数字、下划线和短横线')
+  }
+  return normalized
+}
+
+/** 服务端插件名校验（点号合法；. / .. 与路径分隔符一律拒绝） */
+export function validateServerPluginName(name: string): string {
+  const normalized = name.trim()
+  if (
+    !normalized ||
+    normalized === '.' ||
+    normalized === '..' ||
+    !SERVER_PLUGIN_NAME_RE.test(normalized)
+  ) {
+    throw new ExtensionNameError('插件名称只能包含字母、数字、点、下划线和短横线')
   }
   return normalized
 }
@@ -145,6 +187,17 @@ export function safeExtensionPath(targetDir: string, name: string): string {
   return targetPath
 }
 
+/** 服务端插件路径遏制：名称白名单 + realpath 必须落在 plugins/ 内 */
+export function safeServerPluginPath(pluginDir: string, name: string): string {
+  const normalizedName = validateServerPluginName(name)
+  const realPluginDir = realpathBestEffort(pluginDir)
+  const targetPath = realpathBestEffort(join(realPluginDir, normalizedName))
+  if (!isPathUnder(realPluginDir, targetPath)) {
+    throw new ExtensionPathError('插件路径超出受管目录')
+  }
+  return targetPath
+}
+
 // ---------------------------------------------------------------------------
 // git 可执行解析（← _get_git_command 的目录语义 → exe 路径）
 // ---------------------------------------------------------------------------
@@ -162,8 +215,8 @@ export type GitRunner = (
   signal?: AbortSignal,
 ) => Promise<GitRunnerResult>
 
-/** git 克隆超时（毫秒）：网络卡死/认证挂起时不能无限占住安装流程 */
-const GIT_CLONE_TIMEOUT_MS = 120_000
+/** git 网络操作超时（毫秒）：克隆/抓取/更新卡死时不能无限占住安装流程 */
+const GIT_NETWORK_TIMEOUT_MS = 120_000
 
 /** 默认实现：复用 git.ts 的可执行解析（env_mode 决定系统/便携 git；
  *  embedded 扩展安装不走本 runner——installFromGit 按 env_mode 路由 IsoGitOps 浅克隆） */
@@ -172,7 +225,7 @@ const defaultGitRunner: GitRunner = async (args, cwd, signal) => {
   const proc = spawnAsync({ cmd: [gitExe, ...args], cwd, windowsHide: true })
   let timedOut = false
   const timeoutMessage = (detail: string): string =>
-    `克隆超时（超过 ${GIT_CLONE_TIMEOUT_MS}ms），已终止 git 进程${detail.trim() ? `: ${detail.trim()}` : ''}`
+    `Git 操作超时（超过 ${GIT_NETWORK_TIMEOUT_MS}ms），已终止 git 进程${detail.trim() ? `: ${detail.trim()}` : ''}`
   const abort = (): void => {
     try {
       proc.kill()
@@ -189,7 +242,7 @@ const defaultGitRunner: GitRunner = async (args, cwd, signal) => {
       timedOut = true
       abort()
       reject(new Error('git clone timeout'))
-    }, GIT_CLONE_TIMEOUT_MS)
+    }, GIT_NETWORK_TIMEOUT_MS)
   })
   const collected = Promise.all([
     proc.exited,
@@ -286,6 +339,27 @@ function moveTree(src: string, dest: string): void {
 // ExtensionManager
 // ---------------------------------------------------------------------------
 
+export interface IsoRepoUpdateOps {
+  checkRepoUpdate(dir: string): Promise<RepoUpdateStatus>
+  pullRepoUpdate(dir: string): Promise<BoolMessage>
+}
+
+/** 安装落点规格：客户端扩展与服务端插件共用同一套 Git/ZIP 管线 */
+interface InstallTargetSpec {
+  targetDir: string
+  /** 用户可见名词（扩展 / 服务端插件），用于日志与错误消息 */
+  label: string
+  validateName: (name: string) => string
+  safePath: (name: string) => string
+  validateInstalled: (path: string) => boolean
+  invalidGitMessage: string
+  invalidZipMessage: string
+}
+
+type CloneVerification =
+  | { ok: true }
+  | { ok: false; networkish: boolean; message: string }
+
 export interface ExtensionManagerOptions {
   /** 启动器根目录（默认 process.cwd()，扩展目录相对它拼接） */
   baseDir?: string
@@ -299,6 +373,8 @@ export interface ExtensionManagerOptions {
   getEnvMode?: () => EnvMode
   /** embedded 浅克隆（Phase 4 设计 §8.3；默认 IsoGitOps.cloneDepth；测试注入 mock） */
   isoGitCloneDepth?: (url: string, dir: string, depth?: number) => Promise<BoolMessage>
+  /** embedded 通用仓库更新检查/快进（默认 IsoGitOps；测试注入隔离网络） */
+  isoRepoUpdate?: IsoRepoUpdateOps
   /** 网络类克隆失败后的镜像兜底（默认 mirrors.failoverMirror + 真实探针；测试注入隔离网络） */
   mirrorFailover?: (reason: string) => Promise<MirrorFailoverOutcome>
 }
@@ -310,6 +386,7 @@ export class ExtensionManager {
   private readonly gitRunner: GitRunner
   private readonly getEnvMode: () => EnvMode
   private readonly isoGitCloneDepth: (url: string, dir: string, depth?: number) => Promise<BoolMessage>
+  private readonly isoRepoUpdate: IsoRepoUpdateOps
   private readonly mirrorFailover: (reason: string) => Promise<MirrorFailoverOutcome>
 
   constructor(options: ExtensionManagerOptions = {}) {
@@ -322,6 +399,8 @@ export class ExtensionManager {
     this.isoGitCloneDepth =
       options.isoGitCloneDepth ??
       ((url, dir, depth) => createIsoGitOps({ onLog: (message) => this.log(message) }).cloneDepth(url, dir, depth))
+    this.isoRepoUpdate =
+      options.isoRepoUpdate ?? createIsoGitOps({ onLog: (message) => this.log(message) })
     this.mirrorFailover =
       options.mirrorFailover ??
       ((reason) =>
@@ -347,6 +426,42 @@ export class ExtensionManager {
 
   getUserExtPath(): string {
     return join(this.baseDir, USER_EXT_DIR)
+  }
+
+  getServerPluginPath(): string {
+    return join(this.baseDir, SERVER_PLUGIN_DIR)
+  }
+
+  /** config.yaml 视图：生产走进程单例（避免双实例互相覆盖），测试/注入 baseDir 走独立实例 */
+  private stConfigView(): StConfig {
+    return this.baseDir === process.cwd()
+      ? getStConfig()
+      : new StConfig({ baseDir: join(this.baseDir, 'SillyTavern') })
+  }
+
+  /** config.yaml enableServerPlugins 当前值（未安装/读取失败 → false） */
+  serverPluginsEnabled(): boolean {
+    if (!this.checkStInstalledDir()) return false
+    return this.stConfigView().enableServerPlugins
+  }
+
+  /** 服务端插件总开关：写入 config.yaml（重启 SillyTavern 生效） */
+  setServerPluginsEnabled(enabled: boolean): BoolMessage {
+    if (!this.checkStInstalledDir()) {
+      return { ok: false, message: 'SillyTavern 未安装，无法修改服务端插件开关' }
+    }
+    try {
+      if (!this.stConfigView().setServerPluginsEnabled(enabled)) {
+        return { ok: false, message: 'config.yaml 写入失败，请检查文件权限' }
+      }
+      const message = `服务端插件已${enabled ? '启用' : '禁用'}（重启 SillyTavern 后生效）`
+      this.log(message)
+      return { ok: true, message }
+    } catch (err) {
+      const errorMsg = `修改服务端插件开关失败: ${err instanceof Error ? err.message : String(err)}`
+      logError(`[extensions] ${errorMsg}`)
+      return { ok: false, message: errorMsg }
+    }
   }
 
   private extPathOf(extType: ExtensionType): string {
@@ -381,7 +496,11 @@ export class ExtensionManager {
 
   /** ← _load_manifest */
   loadManifest(extPath: string): ExtensionManifest | null {
-    const manifestPath = join(extPath, 'manifest.json')
+    return this.loadJsonManifest(join(extPath, 'manifest.json'))
+  }
+
+  /** 通用 JSON 清单加载（客户端扩展 manifest.json / 服务端插件 package.json） */
+  private loadJsonManifest(manifestPath: string): ExtensionManifest | null {
     if (existsSync(manifestPath)) {
       try {
         const parsed: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'))
@@ -404,6 +523,23 @@ export class ExtensionManager {
     return existsSync(join(extPath, 'manifest.json')) || existsSync(join(extPath, 'index.js'))
   }
 
+  /**
+   * 服务端插件有效性：package.json main 指向本目录内实际文件，或存在
+   * index.js/index.cjs/index.mjs（对齐 ST plugin-loader 的目录加载顺序）。
+   */
+  isValidServerPlugin(pluginPath: string): boolean {
+    if (!isDirSync(pluginPath)) return false
+    const manifest = this.loadJsonManifest(join(pluginPath, 'package.json'))
+    if (typeof manifest?.main === 'string' && manifest.main.length > 0) {
+      const root = realpathBestEffort(pluginPath)
+      const mainPath = realpathBestEffort(join(pluginPath, manifest.main))
+      if (isPathUnder(root, mainPath) && existsSync(mainPath)) return true
+    }
+    return ['index.js', 'index.cjs', 'index.mjs'].some((file) =>
+      existsSync(join(pluginPath, file)),
+    )
+  }
+
   /** ← scan_extensions（含按名称小写排序、隐藏目录跳过） */
   scanExtensions(extType: ExtensionType, signal?: AbortSignal): ExtensionInfo[] {
     const extensions: ExtensionInfo[] = []
@@ -421,6 +557,7 @@ export class ExtensionManager {
         if (signal?.aborted) throw signal.reason ?? new Error('扫描已取消')
         const itemPath = join(basePath, item)
         if (isDirSync(itemPath) && !item.startsWith('.')) {
+          const isGitRepo = existsSync(join(itemPath, '.git'))
           if (this.isValidExtension(itemPath)) {
             extensions.push({
               name: item,
@@ -429,6 +566,7 @@ export class ExtensionManager {
               manifest: this.loadManifest(itemPath),
               isValid: true,
               errorMsg: '',
+              isGitRepo,
             })
           } else {
             // 无效扩展但仍然显示
@@ -439,6 +577,7 @@ export class ExtensionManager {
               manifest: null,
               isValid: false,
               errorMsg: '缺少 manifest.json 或 index.js',
+              isGitRepo,
             })
           }
         }
@@ -459,6 +598,262 @@ export class ExtensionManager {
       global: this.scanExtensions('global', signal),
       user: this.scanExtensions('user', signal),
     }
+  }
+
+  /**
+   * 扫描 SillyTavern/plugins（服务端插件）：目录包读取 package.json，
+   * 单文件插件接受 .js/.cjs/.mjs；跳过隐藏项、node_modules 与 ST 自身保留文件。
+   */
+  scanServerPlugins(signal?: AbortSignal): ServerPluginInfo[] {
+    const plugins: ServerPluginInfo[] = []
+    const basePath = this.getServerPluginPath()
+    if (!isDirSync(basePath)) return plugins
+    try {
+      for (const item of readdirSync(basePath)) {
+        if (signal?.aborted) throw signal.reason ?? new Error('扫描已取消')
+        if (
+          item.startsWith('.') ||
+          item === 'node_modules' ||
+          SERVER_PLUGIN_RESERVED_NAMES[item] === true
+        ) {
+          continue
+        }
+        const itemPath = join(basePath, item)
+        if (isDirSync(itemPath)) {
+          const manifest = this.loadJsonManifest(join(itemPath, 'package.json'))
+          const isValid = this.isValidServerPlugin(itemPath)
+          plugins.push({
+            name: item,
+            path: itemPath,
+            entryType: 'directory',
+            manifest,
+            isValid,
+            errorMsg: isValid ? '' : '缺少可加载入口（package.json main 或 index.js）',
+            isGitRepo: existsSync(join(itemPath, '.git')),
+          })
+        } else if (/\.(?:js|cjs|mjs)$/i.test(item)) {
+          plugins.push({
+            name: item,
+            path: itemPath,
+            entryType: 'file',
+            manifest: null,
+            isValid: true,
+            errorMsg: '',
+            isGitRepo: false,
+          })
+        }
+      }
+    } catch (err) {
+      if ((err instanceof Error && err.message === '扫描已取消') || signal?.aborted) throw err
+      this.log(`扫描服务端插件失败: ${err instanceof Error ? err.message : String(err)}`)
+    }
+    plugins.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+    return plugins
+  }
+
+  /** 删除服务端插件条目（目录或单文件）；重启 SillyTavern 生效 */
+  deleteServerPlugin(plugin: ServerPluginInfo): BoolMessage {
+    try {
+      const name = validateServerPluginName(plugin.name)
+      if (SERVER_PLUGIN_RESERVED_NAMES[name] === true) {
+        return { ok: false, message: `内置文件不可删除: ${name}` }
+      }
+      const expectedPath = safeServerPluginPath(this.getServerPluginPath(), name)
+      if (realpathBestEffort(plugin.path) !== expectedPath) {
+        throw new ExtensionPathError('插件路径不在声明的服务端插件目录中')
+      }
+      if (!existsSync(expectedPath)) {
+        return { ok: false, message: `插件不存在: ${expectedPath}` }
+      }
+      if (isDirSync(expectedPath)) removeTree(expectedPath)
+      else rmSync(expectedPath)
+      const message = `已删除服务端插件: ${name}（重启 SillyTavern 后生效）`
+      this.log(message)
+      return { ok: true, message }
+    } catch (err) {
+      const errorMsg = `删除服务端插件失败: ${err instanceof Error ? err.message : String(err)}`
+      logError(`[extensions] ${errorMsg}`)
+      return { ok: false, message: errorMsg }
+    }
+  }
+
+  /** 受管根（全局/用户/服务端插件）内的路径才允许更新操作 */
+  private isManagedPath(targetPath: string): boolean {
+    const realTarget = realpathBestEffort(targetPath)
+    return [this.getGlobalExtPath(), this.getUserExtPath(), this.getServerPluginPath()].some(
+      (root) => isPathUnder(realpathBestEffort(root), realTarget),
+    )
+  }
+
+  /** 抓取远端（镜像变更时用显式 URL + refspec，避免改写 remote.origin.url） */
+  private async fetchUpdateSource(dir: string): Promise<BoolMessage> {
+    const remote = await this.gitRunner(['remote', 'get-url', 'origin'], dir)
+    let args = ['fetch', '--quiet', 'origin']
+    if (remote.ok) {
+      const stored = remote.stdout.trim()
+      const effective = this.applyGithubMirror(stored)
+      if (effective !== stored) {
+        args = ['fetch', '--quiet', effective, '+refs/heads/*:refs/remotes/origin/*']
+      }
+    }
+    const result = await this.gitRunner(args, dir)
+    if (!result.ok) {
+      return { ok: false, message: `抓取远端失败: ${result.stderr.trim() || '未知错误'}` }
+    }
+    return { ok: true, message: '抓取完成' }
+  }
+
+  /** 远端跟踪分支（@{u} 优先；无 upstream 时回落 origin/<当前分支>） */
+  private async resolveUpstreamRef(dir: string): Promise<string | null> {
+    const upstream = await this.gitRunner(
+      ['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
+      dir,
+    )
+    if (upstream.ok) {
+      const ref = upstream.stdout.trim()
+      if (ref.length > 0 && ref !== '@{u}') return ref
+    }
+    const branch = await this.gitRunner(['rev-parse', '--abbrev-ref', 'HEAD'], dir)
+    if (!branch.ok) return null
+    const name = branch.stdout.trim()
+    if (name.length === 0 || name === 'HEAD') return null
+    return `origin/${name}`
+  }
+
+  private async readCommit(dir: string, ref: string): Promise<string | null> {
+    const result = await this.gitRunner(['rev-parse', '--verify', ref], dir)
+    const commit = result.stdout.trim()
+    return result.ok && commit.length > 0 ? commit : null
+  }
+
+  /** 检查单个扩展/服务端插件的更新状态（embedded → isoGit；spawn → git fetch + 祖先比较） */
+  async checkUpdate(targetPath: string): Promise<RepoUpdateStatus> {
+    if (!this.isManagedPath(targetPath)) {
+      return {
+        state: 'failed',
+        message: '路径不在受管扩展目录内',
+        currentCommit: null,
+        remoteCommit: null,
+      }
+    }
+    if (this.getEnvMode() === 'embedded') {
+      return this.isoRepoUpdate.checkRepoUpdate(targetPath)
+    }
+    if (!existsSync(join(targetPath, '.git'))) {
+      return {
+        state: 'not-git',
+        message: '非 Git 安装，无法检查更新',
+        currentCommit: null,
+        remoteCommit: null,
+      }
+    }
+    const fetched = await this.fetchUpdateSource(targetPath)
+    if (!fetched.ok) {
+      return { state: 'failed', message: fetched.message, currentCommit: null, remoteCommit: null }
+    }
+    const upstream = await this.resolveUpstreamRef(targetPath)
+    if (!upstream) {
+      return {
+        state: 'failed',
+        message: '无法确定远端跟踪分支（未配置 upstream 或 detached HEAD）',
+        currentCommit: null,
+        remoteCommit: null,
+      }
+    }
+    const local = await this.readCommit(targetPath, 'HEAD')
+    const remote = await this.readCommit(targetPath, upstream)
+    if (!local || !remote) {
+      return {
+        state: 'failed',
+        message: `无法读取提交（${upstream}）`,
+        currentCommit: local,
+        remoteCommit: remote,
+      }
+    }
+    if (local === remote) {
+      return {
+        state: 'up-to-date',
+        message: '已是最新版本',
+        currentCommit: local,
+        remoteCommit: remote,
+      }
+    }
+    const behind = await this.gitRunner(
+      ['merge-base', '--is-ancestor', 'HEAD', upstream],
+      targetPath,
+    )
+    if (behind.ok) {
+      return {
+        state: 'update-available',
+        message: `发现新版本（${remote.slice(0, 7)}）`,
+        currentCommit: local,
+        remoteCommit: remote,
+      }
+    }
+    const ahead = await this.gitRunner(
+      ['merge-base', '--is-ancestor', upstream, 'HEAD'],
+      targetPath,
+    )
+    if (ahead.ok) {
+      return {
+        state: 'local-ahead',
+        message: '本地版本领先于远端',
+        currentCommit: local,
+        remoteCommit: remote,
+      }
+    }
+    return {
+      state: 'diverged',
+      message: '本地与远端提交历史已分叉，无法自动更新',
+      currentCommit: local,
+      remoteCommit: remote,
+    }
+  }
+
+  /** 手动更新：脏工作区拒绝；仅 fast-forward，失败不覆盖本地内容 */
+  async updateManagedItem(targetPath: string): Promise<BoolMessage> {
+    if (!this.isManagedPath(targetPath)) {
+      return { ok: false, message: '路径不在受管扩展目录内' }
+    }
+    if (this.getEnvMode() === 'embedded') {
+      const result = await this.isoRepoUpdate.pullRepoUpdate(targetPath)
+      if (result.ok) this.log(result.message)
+      return result
+    }
+    if (!existsSync(join(targetPath, '.git'))) {
+      return { ok: false, message: '非 Git 安装，无法更新' }
+    }
+    const dirty = await this.gitRunner(
+      ['status', '--porcelain', '--untracked-files=no'],
+      targetPath,
+    )
+    if (!dirty.ok) {
+      return { ok: false, message: `读取工作区状态失败: ${dirty.stderr.trim() || '未知错误'}` }
+    }
+    if (dirty.stdout.trim().length > 0) {
+      return { ok: false, message: '存在未提交的本地修改，已中止更新（请先处理后再试）' }
+    }
+    const fetched = await this.fetchUpdateSource(targetPath)
+    if (!fetched.ok) return { ok: false, message: fetched.message }
+    const upstream = await this.resolveUpstreamRef(targetPath)
+    if (!upstream) {
+      return { ok: false, message: '无法确定远端跟踪分支（未配置 upstream 或 detached HEAD）' }
+    }
+    const before = await this.readCommit(targetPath, 'HEAD')
+    const merged = await this.gitRunner(['merge', '--ff-only', upstream], targetPath)
+    if (!merged.ok) {
+      return {
+        ok: false,
+        message: `更新失败: ${merged.stderr.trim() || merged.stdout.trim() || '未知错误'}`,
+      }
+    }
+    const after = await this.readCommit(targetPath, 'HEAD')
+    const message =
+      before === after
+        ? '已是最新版本'
+        : `更新成功（${before?.slice(0, 7) ?? '未知'} → ${after?.slice(0, 7) ?? '未知'}）`
+    this.log(message)
+    return { ok: true, message }
   }
 
   /** ← delete_extension */
@@ -540,10 +935,61 @@ export class ExtensionManager {
     }
   }
 
+  /** 客户端扩展安装落点规格 */
+  private clientInstallTarget(extType: ExtensionType): InstallTargetSpec {
+    const targetDir = this.extPathOf(extType)
+    return {
+      targetDir,
+      label: '扩展',
+      validateName: validateExtensionName,
+      safePath: (name) => safeExtensionPath(targetDir, name),
+      validateInstalled: (path) => this.isValidExtension(path),
+      invalidGitMessage:
+        '安装的仓库不是有效的 SillyTavern 扩展（缺少 manifest.json 或 index.js）',
+      invalidZipMessage:
+        'ZIP 文件内容不是有效的 SillyTavern 扩展（缺少 manifest.json 或 index.js）',
+    }
+  }
+
+  /** 服务端插件安装落点规格（SillyTavern/plugins） */
+  private serverInstallTarget(): InstallTargetSpec {
+    const targetDir = this.getServerPluginPath()
+    return {
+      targetDir,
+      label: '服务端插件',
+      validateName: validateServerPluginName,
+      safePath: (name) => safeServerPluginPath(targetDir, name),
+      validateInstalled: (path) => this.isValidServerPlugin(path),
+      invalidGitMessage:
+        '安装的仓库不是有效的 SillyTavern 服务端插件（缺少 package.json main 或 index.js）',
+      invalidZipMessage:
+        'ZIP 文件内容不是有效的 SillyTavern 服务端插件（缺少 package.json main 或 index.js）',
+    }
+  }
+
   /** ← install_from_git */
   async installFromGit(
     repoUrl: string,
     extType: ExtensionType,
+    customName?: string,
+    signal?: AbortSignal,
+  ): Promise<BoolMessage> {
+    return this.installGitInto(repoUrl, this.clientInstallTarget(extType), customName, signal)
+  }
+
+  /** 从 Git 安装服务端插件（SillyTavern/plugins） */
+  async installServerPluginFromGit(
+    repoUrl: string,
+    customName?: string,
+    signal?: AbortSignal,
+  ): Promise<BoolMessage> {
+    return this.installGitInto(repoUrl, this.serverInstallTarget(), customName, signal)
+  }
+
+  /** Git 安装管线（客户端扩展/服务端插件共用；spec 决定落点、名称规则与有效性判定） */
+  private async installGitInto(
+    repoUrl: string,
+    spec: InstallTargetSpec,
     customName?: string,
     signal?: AbortSignal,
   ): Promise<BoolMessage> {
@@ -559,37 +1005,37 @@ export class ExtensionManager {
       return { ok: false, message: `无效的仓库 URL: ${repoUrl}` }
     }
 
-    const targetDir = this.extPathOf(extType)
-    this.ensureDirExists(targetDir)
+    this.ensureDirExists(spec.targetDir)
 
-    // 从 URL 提取扩展名称
+    // 从 URL 提取名称
     let extName: string
     if (customName) {
       extName = customName
     } else {
       const extracted = this.extractRepoNameFromUrl(repoUrl)
       if (!extracted) {
-        return { ok: false, message: '无法从 URL 提取扩展名称，请提供自定义名称' }
+        return { ok: false, message: `无法从 URL 提取${spec.label}名称，请提供自定义名称` }
       }
       extName = extracted
     }
 
     let targetPath: string
     try {
-      extName = validateExtensionName(extName)
-      targetPath = safeExtensionPath(targetDir, extName)
+      extName = spec.validateName(extName)
+      targetPath = spec.safePath(extName)
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
     }
 
     // 检查是否已存在
     if (existsSync(targetPath)) {
-      return { ok: false, message: `扩展已存在: ${extName}` }
+      return { ok: false, message: `${spec.label}已存在: ${extName}` }
     }
 
+    const verify = (path: string): CloneVerification => this.verifyCloned(path, spec)
     try {
-      this.log(`正在从 Git 安装扩展: ${extName}`)
-      let attempt = await this.attemptClone(repoUrl, targetPath, signal)
+      this.log(`正在从 Git 安装${spec.label}: ${extName}`)
+      let attempt = await this.attemptClone(repoUrl, targetPath, verify, signal)
       // 网络类克隆失败 → 取证式镜像兜底（探活当前镜像，确不可达才切换）后重试一次；
       // 手动模式/当前镜像仍可达时不动配置，按原样回报失败
       if (!attempt.ok && attempt.networkish) {
@@ -600,22 +1046,23 @@ export class ExtensionManager {
           attempt = await this.attemptClone(
             this.applyGithubMirror(originalUrl),
             targetPath,
+            verify,
             signal,
           )
         }
       }
       if (attempt.ok) {
-        this.log(`成功安装扩展: ${extName}`)
-        return { ok: true, message: `成功安装扩展: ${extName}` }
+        this.log(`成功安装${spec.label}: ${extName}`)
+        return { ok: true, message: `成功安装${spec.label}: ${extName}` }
       }
       // 最终失败：清理本次残留（镜像切换重试前已清一次；未切换或重试再失败在这里兜底），
-      // 否则半成品目录会让下次安装永远撞"扩展已存在"
+      // 否则半成品目录会让下次安装永远撞"已存在"
       if (existsSync(targetPath)) {
         removeTree(targetPath, true)
       }
       return { ok: false, message: attempt.message }
     } catch (err) {
-      const errorMsg = `安装扩展失败: ${err instanceof Error ? err.message : String(err)}`
+      const errorMsg = `安装${spec.label}失败: ${err instanceof Error ? err.message : String(err)}`
       logError(`[extensions] ${errorMsg}`)
       if (existsSync(targetPath)) {
         removeTree(targetPath, true)
@@ -632,11 +1079,12 @@ export class ExtensionManager {
   private async attemptClone(
     repoUrl: string,
     targetPath: string,
+    verify: (path: string) => CloneVerification,
     signal?: AbortSignal,
-  ): Promise<{ ok: true } | { ok: false; networkish: boolean; message: string }> {
+  ): Promise<CloneVerification> {
     if (this.getEnvMode() === 'embedded') {
       const isoResult = await this.isoGitCloneDepth(repoUrl, targetPath, 1)
-      if (isoResult.ok) return this.verifyClonedExtension(targetPath)
+      if (isoResult.ok) return verify(targetPath)
       const isoError = isoResult.message.trim() || '未知错误'
       return {
         ok: false,
@@ -650,7 +1098,7 @@ export class ExtensionManager {
       this.baseDir,
       signal,
     )
-    if (result.exitCode === 0) return this.verifyClonedExtension(targetPath)
+    if (result.exitCode === 0) return verify(targetPath)
     const errorMsg = result.stderr.trim() || '未知错误'
     return {
       ok: false,
@@ -659,16 +1107,14 @@ export class ExtensionManager {
     }
   }
 
-  /** 克隆产物校验：非有效扩展 → 清理目录并报错（两路径语义一致） */
-  private verifyClonedExtension(
-    targetPath: string,
-  ): { ok: true } | { ok: false; networkish: boolean; message: string } {
-    if (this.isValidExtension(targetPath)) return { ok: true }
+  /** 克隆产物校验：非有效落点形态 → 清理目录并报错（两路径语义一致） */
+  private verifyCloned(targetPath: string, spec: InstallTargetSpec): CloneVerification {
+    if (spec.validateInstalled(targetPath)) return { ok: true }
     removeTree(targetPath, true)
     return {
       ok: false,
       networkish: false,
-      message: '安装的仓库不是有效的 SillyTavern 扩展（缺少 manifest.json 或 index.js）',
+      message: spec.invalidGitMessage,
     }
   }
 
@@ -712,6 +1158,25 @@ export class ExtensionManager {
     customName?: string,
     signal?: AbortSignal,
   ): BoolMessage {
+    return this.installZipInto(zipPath, this.clientInstallTarget(extType), customName, signal)
+  }
+
+  /** 从 ZIP 安装服务端插件（SillyTavern/plugins） */
+  installServerPluginFromZip(
+    zipPath: string,
+    customName?: string,
+    signal?: AbortSignal,
+  ): BoolMessage {
+    return this.installZipInto(zipPath, this.serverInstallTarget(), customName, signal)
+  }
+
+  /** ZIP 安装管线（客户端扩展/服务端插件共用；spec 决定落点、名称规则与有效性判定） */
+  private installZipInto(
+    zipPath: string,
+    spec: InstallTargetSpec,
+    customName?: string,
+    signal?: AbortSignal,
+  ): BoolMessage {
     if (!existsSync(zipPath)) {
       return { ok: false, message: `ZIP 文件不存在: ${zipPath}` }
     }
@@ -719,26 +1184,25 @@ export class ExtensionManager {
       return { ok: false, message: '无效的文件格式，请选择 ZIP 文件' }
     }
 
-    const targetDir = this.extPathOf(extType)
-    this.ensureDirExists(targetDir)
+    this.ensureDirExists(spec.targetDir)
 
     let extName = customName ? customName : this.extractNameFromZipFilename(zipPath)
 
     let targetPath: string
     try {
-      extName = validateExtensionName(extName)
-      targetPath = safeExtensionPath(targetDir, extName)
+      extName = spec.validateName(extName)
+      targetPath = spec.safePath(extName)
     } catch (err) {
       return { ok: false, message: err instanceof Error ? err.message : String(err) }
     }
 
     if (existsSync(targetPath)) {
-      return { ok: false, message: `扩展已存在: ${extName}` }
+      return { ok: false, message: `${spec.label}已存在: ${extName}` }
     }
 
     let tempDir: string | null = null
     try {
-      this.log(`正在从 ZIP 安装扩展: ${extName}`)
+      this.log(`正在从 ZIP 安装${spec.label}: ${extName}`)
 
       // 创建临时目录解压
       tempDir = mkdtempSync(join(tmpdir(), 'stlext'))
@@ -767,26 +1231,26 @@ export class ExtensionManager {
       if (onlyItem !== undefined && isDirSync(join(tempDir, onlyItem))) {
         sourcePath = join(tempDir, onlyItem)
         if (!customName) {
-          extName = validateExtensionName(onlyItem)
-          targetPath = safeExtensionPath(targetDir, extName)
+          extName = spec.validateName(onlyItem)
+          targetPath = spec.safePath(extName)
           if (existsSync(targetPath)) {
-            return { ok: false, message: `扩展已存在: ${extName}` }
+            return { ok: false, message: `${spec.label}已存在: ${extName}` }
           }
         }
       }
 
-      // 检查是否是有效的扩展
-      if (this.isValidExtension(sourcePath)) {
+      // 检查是否是有效的落点形态
+      if (spec.validateInstalled(sourcePath)) {
         moveTree(sourcePath, targetPath)
-        this.log(`成功安装扩展: ${extName}`)
-        return { ok: true, message: `成功安装扩展: ${extName}` }
+        this.log(`成功安装${spec.label}: ${extName}`)
+        return { ok: true, message: `成功安装${spec.label}: ${extName}` }
       }
       return {
         ok: false,
-        message: 'ZIP 文件内容不是有效的 SillyTavern 扩展（缺少 manifest.json 或 index.js）',
+        message: spec.invalidZipMessage,
       }
     } catch (err) {
-      const errorMsg = `安装扩展失败: ${err instanceof Error ? err.message : String(err)}`
+      const errorMsg = `安装${spec.label}失败: ${err instanceof Error ? err.message : String(err)}`
       logError(`[extensions] ${errorMsg}`)
       // 清理可能残留的文件
       if (existsSync(targetPath)) {

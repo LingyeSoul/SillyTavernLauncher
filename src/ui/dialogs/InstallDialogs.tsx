@@ -1,13 +1,13 @@
 /**
  * 扩展安装对话框 ×2（设计 §4.7）：
- * - Git 安装（480）：仓库 URL input mono 13 + 安装目标 Select（全局/用户）。
+ * - Git 安装（480）：仓库 URL input mono 13 + 安装目标 Select（全局/用户/服务端插件）。
  * - ZIP 安装（480）：路径只读 input mono + 浏览…（PowerShell OpenFileDialog）+ 目标 Select。
  * 校验语义 ← extension_page（http(s)/git@ 前缀、非空 ZIP 路径）；安装有 busy 状态反馈
  * （内联不确定进度条；busy 期间可关窗后台继续——安装无中止协议故不被取消，
  * 完成/失败经 toast 送达；在途锁防同/异对话框并发装互相踩踏）。
  */
 import { useState } from 'react'
-import { getExtensionManager, type ExtensionType } from '../../services/extensions'
+import { getExtensionManager, type InstallTarget } from '../../services/extensions'
 import { pickZipFile } from '../../services/platform'
 import { useTerminalLogs } from '../../stores/terminalLogs'
 import { uiStateActions, useUiState } from '../../stores/uiState'
@@ -19,12 +19,12 @@ import { ProgressBar } from '../components/ProgressBar'
 import { Select } from '../components/Select'
 
 const TEXTS = {
-  gitTitle: '从 Git 安装扩展',
+  gitTitle: '从 Git 安装扩展 / 插件',
   gitHint: '支持 GitHub 仓库，自动使用设置的镜像源加速下载',
   gitUrlLabel: 'Git 仓库地址',
   gitUrlEmpty: '请输入 Git 仓库地址',
   gitUrlInvalid: '无效的 Git 仓库地址',
-  zipTitle: '从 ZIP 安装扩展',
+  zipTitle: '从 ZIP 安装扩展 / 插件',
   zipHint: '请选择 ZIP 文件或输入文件路径',
   zipPathLabel: 'ZIP 文件路径',
   zipPathPlaceholder: '请选择 ZIP 文件',
@@ -47,6 +47,7 @@ let extInstallDismissed = false
 const TARGET_ITEMS = [
   { value: 'global', label: '全局插件' },
   { value: 'user', label: '用户插件' },
+  { value: 'server', label: '服务端插件' },
 ]
 
 /** Escape 结算专用（PR4：动作按钮一律走 useModalClose 的 requestClose 播退场；
@@ -63,7 +64,7 @@ function GitInstallActions({
   setInstalling,
 }: {
   url: string
-  target: string
+  target: InstallTarget
   installing: boolean
   setInstalling: (v: boolean) => void
 }) {
@@ -80,7 +81,6 @@ function GitInstallActions({
       uiStateActions.pushToast('error', TEXTS.gitUrlInvalid)
       return
     }
-    const extType: ExtensionType = target === 'global' ? 'global' : 'user'
     if (extInstallInFlight) {
       uiStateActions.pushToast('info', TEXTS.inFlight)
       return
@@ -93,8 +93,15 @@ function GitInstallActions({
       const manager = getExtensionManager({
         log: (message) => useTerminalLogs.getState().appendLine(message),
       })
-      const result = await manager.installFromGit(trimmed, extType)
-      uiStateActions.pushToast(result.ok ? 'success' : 'error', result.message)
+      const result =
+        target === 'server'
+          ? await manager.installServerPluginFromGit(trimmed)
+          : await manager.installFromGit(trimmed, target)
+      const message =
+        result.ok && target === 'server'
+          ? `${result.message}（重启 SillyTavern 后生效）`
+          : result.message
+      uiStateActions.pushToast(result.ok ? 'success' : 'error', message)
       // 安装完成后 bump 计数驱动 ExtensionsView 重扫；用户已关窗则不再替其关顶层对话框
       uiStateActions.bumpExtensions()
       if (!extInstallDismissed) requestClose()
@@ -115,11 +122,18 @@ function GitInstallActions({
   )
 }
 
-export function GitInstallDialog() {
+export interface GitInstallDialogProps {
+  initialTarget: InstallTarget
+}
+
+export function GitInstallDialog({ initialTarget }: GitInstallDialogProps) {
   const t = useTheme()
   const [url, setUrl] = useState('')
-  const [target, setTarget] = useState('global')
+  const [target, setTarget] = useState<InstallTarget>(initialTarget)
   const [installing, setInstalling] = useState(false)
+  const handleTargetChange = (value: string): void => {
+    if (value === 'global' || value === 'user' || value === 'server') setTarget(value)
+  }
 
   return (
     <Modal
@@ -145,7 +159,7 @@ export function GitInstallDialog() {
       <text style={{ fontSize: 13, color: t.text.primary, fontFamily: t.font.sans, marginBottom: 4 }}>
         {TEXTS.targetLabel}
       </text>
-      <Select items={TARGET_ITEMS} value={target} onValueChange={setTarget} width={160} testId="git-install-target" />
+      <Select items={TARGET_ITEMS} value={target} onValueChange={handleTargetChange} width={180} testId="git-install-target" />
       {installing && (
         <div style={{ marginTop: 10 }}>
           <ProgressBar testId="git-install-progress" />
@@ -163,7 +177,7 @@ function ZipInstallActions({
   setInstalling,
 }: {
   path: string
-  target: string
+  target: InstallTarget
   installing: boolean
   setInstalling: (v: boolean) => void
 }) {
@@ -175,7 +189,6 @@ function ZipInstallActions({
       uiStateActions.pushToast('error', TEXTS.zipEmpty)
       return
     }
-    const extType: ExtensionType = target === 'global' ? 'global' : 'user'
     if (extInstallInFlight) {
       uiStateActions.pushToast('info', TEXTS.inFlight)
       return
@@ -188,8 +201,15 @@ function ZipInstallActions({
       const manager = getExtensionManager({
         log: (message) => useTerminalLogs.getState().appendLine(message),
       })
-      const result = await manager.installFromZip(trimmed, extType)
-      uiStateActions.pushToast(result.ok ? 'success' : 'error', result.message)
+      const result =
+        target === 'server'
+          ? manager.installServerPluginFromZip(trimmed)
+          : manager.installFromZip(trimmed, target)
+      const message =
+        result.ok && target === 'server'
+          ? `${result.message}（重启 SillyTavern 后生效）`
+          : result.message
+      uiStateActions.pushToast(result.ok ? 'success' : 'error', message)
       uiStateActions.bumpExtensions()
       if (!extInstallDismissed) requestClose()
     })().finally(() => {
@@ -209,12 +229,19 @@ function ZipInstallActions({
   )
 }
 
-export function ZipInstallDialog() {
+export interface ZipInstallDialogProps {
+  initialTarget: InstallTarget
+}
+
+export function ZipInstallDialog({ initialTarget }: ZipInstallDialogProps) {
   const t = useTheme()
   const [path, setPath] = useState('')
-  const [target, setTarget] = useState('global')
+  const [target, setTarget] = useState<InstallTarget>(initialTarget)
   const [installing, setInstalling] = useState(false)
   const [picking, setPicking] = useState(false)
+  const handleTargetChange = (value: string): void => {
+    if (value === 'global' || value === 'user' || value === 'server') setTarget(value)
+  }
 
   const handleBrowse = (): void => {
     setPicking(true)
@@ -255,7 +282,7 @@ export function ZipInstallDialog() {
       <text style={{ fontSize: 13, color: t.text.primary, fontFamily: t.font.sans, marginBottom: 4 }}>
         {TEXTS.targetLabel}
       </text>
-      <Select items={TARGET_ITEMS} value={target} onValueChange={setTarget} width={160} testId="zip-install-target" />
+      <Select items={TARGET_ITEMS} value={target} onValueChange={handleTargetChange} width={180} testId="zip-install-target" />
       {installing && (
         <div style={{ marginTop: 10 }}>
           <ProgressBar testId="zip-install-progress" />

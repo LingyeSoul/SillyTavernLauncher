@@ -66,13 +66,15 @@ describe('六视图切换', () => {
   }, 120_000)
 
   // 分 tab（2026-09-20）：默认全局 tab 空态 → 切用户 tab（scrollKey 重挂）空态切换。
-  // 种子环境无 SillyTavern 目录，双列表均为空 → 双 EmptyState 路径可断言。
-  it('扩展页分 tab：全局/用户 tab 切换与空态（设置页同款 tab）', async () => {
+  // 种子环境无 SillyTavern 目录，三列表均为空 → EmptyState 路径可断言；
+  // 服务端 tab 额外渲染 enableServerPlugins 开关与「检查更新」入口（2026-11-24）。
+  it('扩展页分 tab：全局/用户/服务端 tab 切换与空态（设置页同款 tab）', async () => {
     session = await launchE2E({ setupCompleted: true })
     const app = session.app
 
     await app.getByTestId('nav-extensions').click()
     await app.getByTestId('ext-git-install').waitFor({ timeoutMs: 10_000 })
+    await app.getByTestId('ext-check-updates').waitFor({ timeoutMs: 5_000 })
     // 默认全局 tab：空态可见（tab 标签计数 0 常显）
     await app.getByText('暂无全局扩展').waitFor({ timeoutMs: 5_000 })
     expect((await app.getByText('暂无全局扩展').all()).length, '全局 tab 空态应唯一').toBe(1)
@@ -82,6 +84,15 @@ describe('六视图切换', () => {
     await app.getByText('暂无用户扩展').waitFor({ timeoutMs: 5_000 })
     const globalNodes = await app.getByText('暂无全局扩展').all()
     expect(globalNodes.length, '切 tab 后全局空态应卸载').toBe(0)
+
+    // 切服务端插件 tab：空态 + 总开关 + 安装入口（安装对话框目标预设 server）
+    await app.getByTestId('extensions-tab-server').click()
+    await app.getByText('暂无服务端插件').waitFor({ timeoutMs: 5_000 })
+    await app.getByTestId('server-plugins-enabled').waitFor({ timeoutMs: 5_000 })
+    expect((await app.getByText('暂无用户扩展').all()).length, '服务端 tab 应卸载用户空态').toBe(0)
+    await app.getByTestId('ext-git-install').click()
+    await app.getByTestId('git-install-url').waitFor({ timeoutMs: 5_000 })
+    await app.getByTestId('git-install-cancel').click()
 
     await sleep(300) // 视图入场动画（240ms）后截图
     await app.screenshot({ path: join(SHOTS_DIR, 'view-extensions-tabs.png') })

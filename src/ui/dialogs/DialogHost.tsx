@@ -24,6 +24,7 @@ import { SyncFirstRunDialog } from './SyncFirstRunDialog'
 import { VersionSwitchDialog } from './VersionSwitchDialog'
 import { GitInstallDialog, ZipInstallDialog } from './InstallDialogs'
 import { DeleteExtensionDialog } from './DeleteExtensionDialog'
+import { DeleteServerPluginDialog } from './DeleteServerPluginDialog'
 import { MirrorSettingsDialog } from './MirrorSettingsDialog'
 
 export function DialogHost() {
@@ -82,11 +83,13 @@ function DialogSlot({ dialog }: { dialog: DialogDescriptor }) {
         />
       )
     case 'gitInstall':
-      return <GitInstallDialog />
+      return <GitInstallDialog initialTarget={dialog.target} />
     case 'zipInstall':
-      return <ZipInstallDialog />
+      return <ZipInstallDialog initialTarget={dialog.target} />
     case 'deleteExtension':
       return <DeleteExtensionDialog ext={dialog.ext} />
+    case 'deleteServerPlugin':
+      return <DeleteServerPluginDialog plugin={dialog.plugin} />
     case 'mirrorSettings':
       return <MirrorSettingsDialog />
     default:

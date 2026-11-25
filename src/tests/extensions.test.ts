@@ -12,10 +12,12 @@ import {
   EXTENSION_NAME_RE,
   ExtensionManager,
   __resetExtensionManagerForTests,
+  extensionDisplayFields,
   getExtensionManager,
   isPathUnder,
   safeExtensionPath,
   validateExtensionName,
+  validateServerPluginName,
   type GitRunnerResult,
 } from '../services/extensions'
 import { realpathBestEffort } from '../services/atomicFs'
@@ -540,6 +542,416 @@ describe('真实 fflate 往返（与 sync server 共用管线）', () => {
     const zipped = zipSync({ 'dir/file.txt': Buffer.from('hello 中文', 'utf8') })
     const unzipped = unzipSync(zipped)
     expect(Buffer.from(unzipped['dir/file.txt'] as Uint8Array).toString('utf8')).toBe('hello 中文')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 服务端插件（SillyTavern/plugins）：扫描/删除/总开关
+// ---------------------------------------------------------------------------
+
+function setupServerPlugin(
+  name: string,
+  options: { git: boolean; index: boolean; manifest: Record<string, unknown> | null },
+): string {
+  const pluginDir = join(baseDir, 'SillyTavern', 'plugins', name)
+  mkdirSync(pluginDir, { recursive: true })
+  if (options.index) writeFileSync(join(pluginDir, 'index.js'), '// plugin', 'utf8')
+  if (options.manifest !== null) {
+    writeFileSync(join(pluginDir, 'package.json'), JSON.stringify(options.manifest), 'utf8')
+  }
+  if (options.git) mkdirSync(join(pluginDir, '.git'), { recursive: true })
+  return pluginDir
+}
+
+describe('服务端插件（plugins/）扫描与删除', () => {
+  it('名称校验：拒绝路径/..，接受点号目录名', () => {
+    expect(validateServerPluginName('plugin-1')).toBe('plugin-1')
+    expect(validateServerPluginName('my.plugin')).toBe('my.plugin')
+    for (const bad of ['../outside', 'a/b', '..', '', 'a\\b']) {
+      expect(() => validateServerPluginName(bad)).toThrow()
+    }
+  })
+
+  it('扫描目录包/单文件/无效目录，跳过保留文件与 node_modules', () => {
+    setupInstalledSt()
+    setupServerPlugin('pkg-plugin', {
+      git: true,
+      index: true,
+      manifest: {
+        name: 'pkg-plugin',
+        version: '2.0.0',
+        author: { name: 'Alice' },
+        main: 'index.js',
+      },
+    })
+    setupServerPlugin('index-only', { git: false, index: true, manifest: null })
+    setupServerPlugin('broken', { git: false, index: false, manifest: null })
+    const pluginsDir = join(baseDir, 'SillyTavern', 'plugins')
+    writeFileSync(join(pluginsDir, 'single.js'), '// single', 'utf8')
+    writeFileSync(join(pluginsDir, 'readme.md'), 'not a plugin', 'utf8')
+    writeFileSync(join(pluginsDir, '.gitkeep'), '', 'utf8')
+    writeFileSync(join(pluginsDir, 'package.json'), '{"name":"sillytavern-plugins"}', 'utf8')
+    mkdirSync(join(pluginsDir, 'node_modules', 'dep'), { recursive: true })
+    writeFileSync(join(pluginsDir, 'node_modules', 'dep', 'package.json'), '{}', 'utf8')
+
+    const manager = makeManager()
+    const plugins = manager.scanServerPlugins()
+    expect(plugins.map((plugin) => plugin.name)).toEqual([
+      'broken',
+      'index-only',
+      'pkg-plugin',
+      'single.js',
+    ])
+
+    const pkg = plugins.find((plugin) => plugin.name === 'pkg-plugin')
+    expect(pkg?.isValid).toBe(true)
+    expect(pkg?.isGitRepo).toBe(true)
+    expect(pkg?.entryType).toBe('directory')
+    expect(extensionDisplayFields(pkg as never)).toMatchObject({
+      displayName: 'pkg-plugin',
+      version: '2.0.0',
+      author: 'Alice',
+    })
+    expect(plugins.find((plugin) => plugin.name === 'broken')?.isValid).toBe(false)
+    expect(plugins.find((plugin) => plugin.name === 'single.js')?.entryType).toBe('file')
+  })
+
+  it('删除目录插件；保留文件与越界名称拒绝', () => {
+    setupInstalledSt()
+    const pluginDir = setupServerPlugin('pkg-plugin', {
+      git: false,
+      index: true,
+      manifest: null,
+    })
+    const manager = makeManager()
+    const [plugin] = manager.scanServerPlugins()
+    expect(manager.deleteServerPlugin(plugin as never).ok).toBe(true)
+    expect(existsSync(pluginDir)).toBe(false)
+
+    writeFileSync(join(baseDir, 'SillyTavern', 'plugins', 'package.json'), '{}', 'utf8')
+    const reserved = manager.deleteServerPlugin({
+      name: 'package.json',
+      path: join(baseDir, 'SillyTavern', 'plugins', 'package.json'),
+      entryType: 'file',
+      manifest: null,
+      isValid: true,
+      errorMsg: '',
+      isGitRepo: false,
+    })
+    expect(reserved.ok).toBe(false)
+    expect(reserved.message).toContain('内置文件不可删除')
+
+    const traversal = manager.deleteServerPlugin({
+      name: '../outside',
+      path: join(baseDir, 'outside'),
+      entryType: 'directory',
+      manifest: null,
+      isValid: true,
+      errorMsg: '',
+      isGitRepo: false,
+    })
+    expect(traversal.ok).toBe(false)
+  })
+
+  it('enableServerPlugins 读写 config.yaml（重启生效）', () => {
+    setupInstalledSt()
+    writeFileSync(
+      join(baseDir, 'SillyTavern', 'config.yaml'),
+      'listen: false\nenableServerPlugins: false\n',
+      'utf8',
+    )
+    const manager = makeManager()
+    expect(manager.serverPluginsEnabled()).toBe(false)
+    const result = manager.setServerPluginsEnabled(true)
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain('启用')
+    expect(readFileSync(join(baseDir, 'SillyTavern', 'config.yaml'), 'utf8')).toContain(
+      'enableServerPlugins: true',
+    )
+    expect(manager.serverPluginsEnabled()).toBe(true)
+  })
+})
+
+describe('服务端插件安装（Git/ZIP 落点 plugins）', () => {
+  it('Git 安装：落点 plugins，克隆产物按服务端插件校验', async () => {
+    setupInstalledSt()
+    const runner = makeGitRunner((args) => {
+      const target = args[args.length - 1] as string
+      mkdirSync(target, { recursive: true })
+      writeFileSync(
+        join(target, 'package.json'),
+        JSON.stringify({ name: 'srv-plugin', main: 'index.js' }),
+        'utf8',
+      )
+      writeFileSync(join(target, 'index.js'), '// srv', 'utf8')
+    })
+    const manager = makeManager({
+      getEnvMode: () => 'portable',
+      gitRunner: runner.run,
+    })
+    const result = await manager.installServerPluginFromGit(
+      'https://github.com/example/srv-plugin.git',
+    )
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain('服务端插件')
+    const target = join(manager.getServerPluginPath(), 'srv-plugin')
+    expect(existsSync(join(target, 'index.js'))).toBe(true)
+    expect(manager.scanServerPlugins().some((plugin) => plugin.name === 'srv-plugin')).toBe(true)
+  })
+
+  it('Git 安装：仅 manifest.json 的客户端扩展被服务端校验拒绝并清理', async () => {
+    setupInstalledSt()
+    const runner = makeGitRunner((args) => {
+      const target = args[args.length - 1] as string
+      mkdirSync(target, { recursive: true })
+      writeFileSync(join(target, 'manifest.json'), '{}', 'utf8')
+    })
+    const manager = makeManager({
+      getEnvMode: () => 'portable',
+      gitRunner: runner.run,
+    })
+    const result = await manager.installServerPluginFromGit(
+      'https://github.com/example/client-only.git',
+    )
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('服务端插件')
+    expect(existsSync(join(manager.getServerPluginPath(), 'client-only'))).toBe(false)
+  })
+
+  it('ZIP 安装：单顶目录包落点 plugins，scan 可见', () => {
+    setupInstalledSt()
+    const zipPath = join(baseDir, 'srv-plugin.zip')
+    writeFileSync(
+      zipPath,
+      zipSync({
+        'srv-plugin/package.json': Buffer.from(
+          JSON.stringify({ name: 'srv-plugin', main: 'index.js' }),
+          'utf8',
+        ),
+        'srv-plugin/index.js': Buffer.from('// srv', 'utf8'),
+      }),
+    )
+    const manager = makeManager()
+    const result = manager.installServerPluginFromZip(zipPath)
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain('服务端插件')
+    expect(existsSync(join(manager.getServerPluginPath(), 'srv-plugin', 'index.js'))).toBe(true)
+    expect(manager.scanServerPlugins().some((plugin) => plugin.name === 'srv-plugin')).toBe(true)
+  })
+
+  it('服务端插件允许点号名称（客户端扩展名称规则不放宽）', async () => {
+    setupInstalledSt()
+    const runner = makeGitRunner((args) => {
+      const target = args[args.length - 1] as string
+      mkdirSync(target, { recursive: true })
+      writeFileSync(join(target, 'index.js'), '// srv', 'utf8')
+    })
+    const manager = makeManager({
+      getEnvMode: () => 'portable',
+      gitRunner: runner.run,
+    })
+    const result = await manager.installServerPluginFromGit(
+      'https://github.com/example/srv.git',
+      'my.plugin',
+    )
+    expect(result.ok).toBe(true)
+    expect(existsSync(join(manager.getServerPluginPath(), 'my.plugin', 'index.js'))).toBe(true)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 更新检查 / 手动更新（spawn 状态机 + embedded 路由）
+// ---------------------------------------------------------------------------
+
+function makeUpdateRunner(script: (args: string[]) => GitRunnerResult | void) {
+  return makeGitRunner(script).run
+}
+
+describe('扩展/服务端插件更新检查', () => {
+  it('非 Git 安装 → not-git，不触达 git', async () => {
+    setupInstalledSt()
+    const pluginDir = setupServerPlugin('plain-plugin', {
+      git: false,
+      index: true,
+      manifest: null,
+    })
+    const manager = makeManager({
+      gitRunner: makeUpdateRunner(() => undefined),
+      getEnvMode: () => 'portable',
+    })
+    const result = await manager.checkUpdate(pluginDir)
+    expect(result.state).toBe('not-git')
+    expect(gitRunnerCalls.length).toBe(0)
+  })
+
+  it('fetch 后远端领先 → update-available（含短哈希）', async () => {
+    setupInstalledSt()
+    const pluginDir = setupServerPlugin('git-plugin', {
+      git: true,
+      index: true,
+      manifest: null,
+    })
+    const manager = makeManager({
+      getEnvMode: () => 'portable',
+      gitRunner: makeUpdateRunner((args) => {
+        const command = args.join(' ')
+        if (command === 'remote get-url origin') {
+          return { ok: true, exitCode: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' }
+        }
+        if (command === 'rev-parse --abbrev-ref --symbolic-full-name @{u}') {
+          return { ok: true, exitCode: 0, stdout: 'origin/main\n', stderr: '' }
+        }
+        if (command === 'rev-parse --verify HEAD') {
+          return { ok: true, exitCode: 0, stdout: 'aaaaaaa1111\n', stderr: '' }
+        }
+        if (command === 'rev-parse --verify origin/main') {
+          return { ok: true, exitCode: 0, stdout: 'bbbbbbb2222\n', stderr: '' }
+        }
+        if (command === 'merge-base --is-ancestor HEAD origin/main') {
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+        }
+        return undefined
+      }),
+    })
+    const result = await manager.checkUpdate(pluginDir)
+    expect(result.state).toBe('update-available')
+    expect(result.currentCommit).toBe('aaaaaaa1111')
+    expect(result.remoteCommit).toBe('bbbbbbb2222')
+    expect(result.message).toContain('bbbbbbb')
+    expect(gitRunnerCalls.some((call) => call.args[0] === 'fetch')).toBe(true)
+  })
+
+  it('HEAD 相同 → up-to-date；本地领先 → local-ahead；分叉 → diverged', async () => {
+    setupInstalledSt()
+    const pluginDir = setupServerPlugin('git-plugin', { git: true, index: true, manifest: null })
+    const run = async (
+      head: string,
+      remote: string,
+      behind: boolean,
+      ahead: boolean,
+    ): Promise<string> => {
+      const manager = makeManager({
+        getEnvMode: () => 'portable',
+        gitRunner: makeUpdateRunner((args) => {
+          const command = args.join(' ')
+          if (command === 'remote get-url origin') {
+            return { ok: true, exitCode: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' }
+          }
+          if (command === 'rev-parse --abbrev-ref --symbolic-full-name @{u}') {
+            return { ok: true, exitCode: 0, stdout: 'origin/main\n', stderr: '' }
+          }
+          if (command === 'rev-parse --verify HEAD') {
+            return { ok: true, exitCode: 0, stdout: `${head}\n`, stderr: '' }
+          }
+          if (command === 'rev-parse --verify origin/main') {
+            return { ok: true, exitCode: 0, stdout: `${remote}\n`, stderr: '' }
+          }
+          if (command === 'merge-base --is-ancestor HEAD origin/main') {
+            return { ok: behind, exitCode: behind ? 0 : 1, stdout: '', stderr: '' }
+          }
+          if (command === 'merge-base --is-ancestor origin/main HEAD') {
+            return { ok: ahead, exitCode: ahead ? 0 : 1, stdout: '', stderr: '' }
+          }
+          return undefined
+        }),
+      })
+      return (await manager.checkUpdate(pluginDir)).state
+    }
+    expect(await run('same', 'same', false, false)).toBe('up-to-date')
+    expect(await run('newer', 'older', false, true)).toBe('local-ahead')
+    expect(await run('left', 'right', false, false)).toBe('diverged')
+  })
+
+  it('受管目录外的路径拒绝检查', async () => {
+    setupInstalledSt()
+    const manager = makeManager({ getEnvMode: () => 'portable' })
+    const result = await manager.checkUpdate(join(baseDir, 'elsewhere'))
+    expect(result.state).toBe('failed')
+    expect(result.message).toContain('不在受管扩展目录内')
+  })
+
+  it('脏工作区拒绝更新，不执行 fetch/merge', async () => {
+    setupInstalledSt()
+    const pluginDir = setupServerPlugin('git-plugin', { git: true, index: true, manifest: null })
+    const manager = makeManager({
+      getEnvMode: () => 'portable',
+      gitRunner: makeUpdateRunner((args) => {
+        if (args.join(' ') === 'status --porcelain --untracked-files=no') {
+          return { ok: true, exitCode: 0, stdout: ' M index.js\n', stderr: '' }
+        }
+        return undefined
+      }),
+    })
+    const result = await manager.updateManagedItem(pluginDir)
+    expect(result.ok).toBe(false)
+    expect(result.message).toContain('本地修改')
+    expect(gitRunnerCalls.some((call) => call.args[0] === 'fetch')).toBe(false)
+  })
+
+  it('干净工作区 → fetch + merge --ff-only，回报新旧短哈希', async () => {
+    setupInstalledSt()
+    const pluginDir = setupServerPlugin('git-plugin', { git: true, index: true, manifest: null })
+    let headReads = 0
+    const manager = makeManager({
+      getEnvMode: () => 'portable',
+      gitRunner: makeUpdateRunner((args) => {
+        const command = args.join(' ')
+        if (command === 'status --porcelain --untracked-files=no') {
+          return { ok: true, exitCode: 0, stdout: '', stderr: '' }
+        }
+        if (command === 'remote get-url origin') {
+          return { ok: true, exitCode: 0, stdout: 'https://github.com/o/r.git\n', stderr: '' }
+        }
+        if (command === 'rev-parse --abbrev-ref --symbolic-full-name @{u}') {
+          return { ok: true, exitCode: 0, stdout: 'origin/main\n', stderr: '' }
+        }
+        if (command === 'rev-parse --verify HEAD') {
+          headReads += 1
+          return {
+            ok: true,
+            exitCode: 0,
+            stdout: headReads === 1 ? 'oldoldold111\n' : 'newnewnew222\n',
+            stderr: '',
+          }
+        }
+        return undefined
+      }),
+    })
+    const result = await manager.updateManagedItem(pluginDir)
+    expect(result.ok).toBe(true)
+    expect(result.message).toContain('oldoldo')
+    expect(result.message).toContain('newnewn')
+    expect(
+      gitRunnerCalls.some((call) => call.args.join(' ') === 'merge --ff-only origin/main'),
+    ).toBe(true)
+  })
+
+  it('embedded 模式路由到 isoGit 实现', async () => {
+    setupInstalledSt()
+    const pluginDir = setupServerPlugin('git-plugin', { git: true, index: true, manifest: null })
+    const calls: string[] = []
+    const manager = makeManager({
+      getEnvMode: () => 'embedded',
+      isoRepoUpdate: {
+        checkRepoUpdate: async (dir) => {
+          calls.push(`check:${dir}`)
+          return {
+            state: 'update-available',
+            message: '发现新版本',
+            currentCommit: 'a',
+            remoteCommit: 'b',
+          }
+        },
+        pullRepoUpdate: async (dir) => {
+          calls.push(`pull:${dir}`)
+          return { ok: true, message: '更新成功' }
+        },
+      },
+    })
+    expect((await manager.checkUpdate(pluginDir)).state).toBe('update-available')
+    expect((await manager.updateManagedItem(pluginDir)).ok).toBe(true)
+    expect(calls).toEqual([`check:${pluginDir}`, `pull:${pluginDir}`])
+    expect(gitRunnerCalls.length).toBe(0)
   })
 })
 
