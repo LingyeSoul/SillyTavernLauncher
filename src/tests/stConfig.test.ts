@@ -95,6 +95,46 @@ describe('StConfig（← st/config.py stcfg）', () => {
     expect(saved.listen).toBe(false)
   })
 
+  it('扩展自动更新键：读写 config.yaml 且保留 extensions 其余字段与注释', () => {
+    writeConfig([
+      '# extensions 注释',
+      'extensions:',
+      '  enabled: true',
+      '  models:',
+      '    autoDownload: false',
+      '  autoUpdate: false',
+      'enableServerPluginsAutoUpdate: false',
+      '',
+    ].join('\n'))
+
+    const config = new StConfig({ baseDir })
+    expect(config.extensionsAutoUpdate).toBe(false)
+    expect(config.serverPluginsAutoUpdate).toBe(false)
+
+    expect(config.setExtensionsAutoUpdate(true)).toBe(true)
+    expect(config.setServerPluginsAutoUpdate(true)).toBe(true)
+
+    const saved = readConfigRoot()
+    const extensions = saved.extensions as Record<string, unknown>
+    expect(extensions.autoUpdate).toBe(true)
+    expect(extensions.enabled).toBe(true)
+    expect((extensions.models as Record<string, unknown>).autoDownload).toBe(false)
+    expect(saved.enableServerPluginsAutoUpdate).toBe(true)
+    expect(readConfigText()).toContain('# extensions 注释')
+  })
+
+  it('扩展自动更新键：保存失败回滚内存值（不谎报）', () => {
+    writeConfig('extensions:\n  autoUpdate: true\nenableServerPluginsAutoUpdate: true\n')
+    const config = new StConfig({ baseDir })
+    // 目标位置换成目录 → rename 恒失败
+    rmSync(join(baseDir, 'config.yaml'))
+    mkdirSync(join(baseDir, 'config.yaml'))
+    expect(config.setExtensionsAutoUpdate(false)).toBe(false)
+    expect(config.extensionsAutoUpdate).toBe(true)
+    expect(config.setServerPluginsAutoUpdate(false)).toBe(false)
+    expect(config.serverPluginsAutoUpdate).toBe(true)
+  })
+
   it('损坏的 config.yaml：加载先备份原文件，后续 save 不丢原文', () => {
     const corruptText = ['listen: true', 'port: [unclosed', 'customKey: keep-me', ''].join('\n')
     writeConfig(corruptText)
@@ -122,8 +162,14 @@ describe('StConfig（← st/config.py stcfg）', () => {
     expect(config.whitelistIps).toEqual(['::1', '127.0.0.1'])
     expect(config.whitelistMode).toBe(true)
     expect(config.enableForwardedWhitelist).toBe(true)
+    expect(config.extensionsAutoUpdate).toBe(true)
+    expect(config.serverPluginsAutoUpdate).toBe(true)
     config.save()
     expect(existsSync(join(baseDir, 'config.yaml'))).toBe(true)
+    // 缺失的 extensions 节由 save 补建，默认开启
+    const saved = readConfigRoot()
+    expect((saved.extensions as Record<string, unknown>).autoUpdate).toBe(true)
+    expect(saved.enableServerPluginsAutoUpdate).toBe(true)
     // 原子写：无 .tmp 残留
     expect(existsSync(`${join(baseDir, 'config.yaml')}.tmp`)).toBe(false)
   })

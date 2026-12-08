@@ -111,8 +111,12 @@ export interface StConfigShape {
   hostWhitelist: { enabled: boolean; scan: boolean; hosts: string[] }
   whitelistMode: boolean
   enableForwardedWhitelist: boolean
+  /** SillyTavern config.yaml：客户端扩展自动更新（extensions.autoUpdate） */
+  extensionsAutoUpdate: boolean
   /** SillyTavern config.yaml：服务端插件总开关（plugins/ 目录加载前置条件） */
   enableServerPlugins: boolean
+  /** SillyTavern config.yaml：服务端插件启动时自动更新（enableServerPluginsAutoUpdate） */
+  serverPluginsAutoUpdate: boolean
   whitelist: string[]
   unifiedWhitelist: boolean
   privateAddressWhitelist: {

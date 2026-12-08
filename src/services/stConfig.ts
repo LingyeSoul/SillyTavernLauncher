@@ -3,7 +3,8 @@
  *
  * - eemeli/yaml Document AST round-trip：保留注释、键序与未知字段。
  * - 托管键：listen/port/requestProxy{enabled,url}/hostWhitelist{enabled,scan,hosts}/
- *   whitelistMode/enableForwardedWhitelist/whitelist[]/unifiedWhitelist/
+ *   whitelistMode/enableForwardedWhitelist/extensions.autoUpdate/enableServerPlugins/
+ *   enableServerPluginsAutoUpdate/whitelist[]/unifiedWhitelist/
  *   privateAddressWhitelist{enabled,allowUnresolvedHosts,log{...},allowedRanges[]}。
  * - whitelist.txt 一次性迁移（_whitelist_migrated 标记）。
  * - 智能子网白名单、unified 模式双向同步。
@@ -75,8 +76,12 @@ export class StConfig {
   hostWhitelistHosts: string[] = ['localhost', '127.0.0.1', '[::1]']
   whitelistMode = true
   enableForwardedWhitelist = true
+  /** 客户端扩展自动更新（config.yaml extensions.autoUpdate；ST 版本更新时生效） */
+  extensionsAutoUpdate = true
   /** 服务端插件总开关（config.yaml enableServerPlugins；false 时 plugins/ 不加载） */
   enableServerPlugins = false
+  /** 服务端插件启动时自动更新（config.yaml enableServerPluginsAutoUpdate） */
+  serverPluginsAutoUpdate = true
   whitelistIps: string[] = ['::1', '127.0.0.1']
   unifiedWhitelist = false
   privateAddressWhitelistEnabled = false
@@ -127,7 +132,10 @@ export class StConfig {
       ])
       this.whitelistMode = boolAt(root, 'whitelistMode', true)
       this.enableForwardedWhitelist = boolAt(root, 'enableForwardedWhitelist', true)
+      const extensions = isRecord(root.extensions) ? root.extensions : {}
+      this.extensionsAutoUpdate = boolAt(extensions, 'autoUpdate', true)
       this.enableServerPlugins = boolAt(root, 'enableServerPlugins', false)
+      this.serverPluginsAutoUpdate = boolAt(root, 'enableServerPluginsAutoUpdate', true)
       this.whitelistIps = stringArrayAt(root, 'whitelist', ['::1', '127.0.0.1'])
       this.unifiedWhitelist = boolAt(root, 'unifiedWhitelist', false)
 
@@ -205,7 +213,10 @@ export class StConfig {
 
       doc.set('whitelistMode', this.whitelistMode)
       doc.set('enableForwardedWhitelist', this.enableForwardedWhitelist)
+      ensureSection(['extensions'])
+      doc.setIn(['extensions', 'autoUpdate'], this.extensionsAutoUpdate)
       doc.set('enableServerPlugins', this.enableServerPlugins)
+      doc.set('enableServerPluginsAutoUpdate', this.serverPluginsAutoUpdate)
       doc.set('whitelist', this.whitelistIps)
       doc.set('unifiedWhitelist', this.unifiedWhitelist)
 
@@ -235,10 +246,28 @@ export class StConfig {
     }
   }
 
+  /** 客户端扩展自动更新（config.yaml extensions.autoUpdate）：失败回滚内存值 */
+  setExtensionsAutoUpdate(enabled: boolean): boolean {
+    const prev = this.extensionsAutoUpdate
+    this.extensionsAutoUpdate = enabled
+    if (this.save()) return true
+    this.extensionsAutoUpdate = prev
+    return false
+  }
+
   /** 服务端插件总开关（config.yaml enableServerPlugins）：保存失败必须可被调用方感知 */
   setServerPluginsEnabled(enabled: boolean): boolean {
     this.enableServerPlugins = enabled
     return this.save()
+  }
+
+  /** 服务端插件自动更新（config.yaml enableServerPluginsAutoUpdate）：失败回滚内存值 */
+  setServerPluginsAutoUpdate(enabled: boolean): boolean {
+    const prev = this.serverPluginsAutoUpdate
+    this.serverPluginsAutoUpdate = enabled
+    if (this.save()) return true
+    this.serverPluginsAutoUpdate = prev
+    return false
   }
 
   /** ← _get_subnet_from_ip：IPv4 → a.b.c.*，IPv6 → x:y::* */
@@ -480,7 +509,9 @@ export class StConfig {
       },
       whitelistMode: this.whitelistMode,
       enableForwardedWhitelist: this.enableForwardedWhitelist,
+      extensionsAutoUpdate: this.extensionsAutoUpdate,
       enableServerPlugins: this.enableServerPlugins,
+      serverPluginsAutoUpdate: this.serverPluginsAutoUpdate,
       whitelist: [...this.whitelistIps],
       unifiedWhitelist: this.unifiedWhitelist,
       privateAddressWhitelist: {

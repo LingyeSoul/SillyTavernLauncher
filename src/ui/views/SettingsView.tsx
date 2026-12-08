@@ -93,6 +93,14 @@ const TEXTS = {
   editHostWhitelist: '编辑白名单',
   unifiedWhitelist: '使用同一白名单',
   unifiedWhitelistDesc: '开启后，IP 白名单和主机白名单将使用相同内容，修改其中一个会自动同步到另一个',
+  // 扩展更新（config.yaml 托管键）
+  sectionExtensions: '扩展更新',
+  extensionsAutoUpdate: '自动更新扩展',
+  extensionsAutoUpdateDesc: '开启后，酒馆版本更新时会自动更新全局/用户扩展；关闭后可在扩展管理中手动更新',
+  serverPluginsAutoUpdate: '自动更新服务端插件',
+  serverPluginsAutoUpdateDesc: '开启后，酒馆启动时会尝试自动更新 plugins/ 下的服务端插件；仅在启用服务端插件时生效',
+  extensionsAutoUpdateFail: '扩展自动更新设置保存失败，请检查 SillyTavern/config.yaml 写入权限',
+  serverPluginsAutoUpdateFail: '服务端插件自动更新设置保存失败，请检查 SillyTavern/config.yaml 写入权限',
   // 更新（酒馆 tab：酒馆更新检查；启动器 tab：启动器更新检查）
   sectionUpdate: '更新',
   stcheckupdate: '自动检查酒馆更新',
@@ -278,6 +286,34 @@ export function SettingsView() {
     } else {
       uiStateActions.pushToast('error', TEXTS.privateFilterFail)
     }
+    settings.reload()
+  }
+
+  /** 客户端扩展自动更新：config.yaml 落盘，失败回滚（setter 内）且不谎报成功 */
+  const handleExtensionsAutoUpdate = (v: boolean): void => {
+    if (!st.setExtensionsAutoUpdate(v)) {
+      settings.reload()
+      uiStateActions.pushToast('error', TEXTS.extensionsAutoUpdateFail)
+      return
+    }
+    uiStateActions.pushToast(
+      'success',
+      `${TEXTS.extensionsAutoUpdate}已${v ? '开启' : '关闭'}（重启酒馆后生效）`,
+    )
+    settings.reload()
+  }
+
+  /** 服务端插件自动更新：config.yaml 落盘，失败回滚（setter 内）且不谎报成功 */
+  const handleServerPluginsAutoUpdate = (v: boolean): void => {
+    if (!st.setServerPluginsAutoUpdate(v)) {
+      settings.reload()
+      uiStateActions.pushToast('error', TEXTS.serverPluginsAutoUpdateFail)
+      return
+    }
+    uiStateActions.pushToast(
+      'success',
+      `${TEXTS.serverPluginsAutoUpdate}已${v ? '开启' : '关闭'}（重启酒馆后生效）`,
+    )
     settings.reload()
   }
 
@@ -639,6 +675,13 @@ const handleEnvModeChange = (v: string): void => {
               uiStateActions.pushToast('success', v ? TEXTS.unifiedOn : TEXTS.unifiedOff)
               settings.reload()
             })}
+          </Card>
+
+          {/* 扩展更新：两条 config.yaml 键均在酒馆启动时读取，改动重启后生效 */}
+          <Card>
+            <SectionTitle title={TEXTS.sectionExtensions} />
+            {switchRow('extensions_auto_update', TEXTS.extensionsAutoUpdate, TEXTS.extensionsAutoUpdateDesc, settings.extensionsAutoUpdate, handleExtensionsAutoUpdate)}
+            {switchRow('server_plugins_auto_update', TEXTS.serverPluginsAutoUpdate, TEXTS.serverPluginsAutoUpdateDesc, settings.serverPluginsAutoUpdate, handleServerPluginsAutoUpdate)}
           </Card>
 
           {/* 酒馆更新 */}

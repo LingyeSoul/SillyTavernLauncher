@@ -268,6 +268,9 @@ describe('设置页分 tab（smoke）', () => {
     expect(renderer.findByTestId('setting-port')).toBeDefined()
     expect(renderer.findByTestId('setting-custom-args')).toBeDefined()
     expect(renderer.findByTestId('setting-stcheckupdate')).toBeDefined()
+    // 扩展更新卡：客户端/服务端自动更新开关（config.yaml 托管键）
+    expect(renderer.findByTestId('setting-extensions_auto_update')).toBeDefined()
+    expect(renderer.findByTestId('setting-server_plugins_auto_update')).toBeDefined()
     // 更新前询问行（2026-10-06）：默认 stcheckupdate=false → 前置未满足，disabled 态渲染
     const askRow = renderer.findByTestId('setting-st_ask_before_update')
     if (!askRow) throw new Error('setting-st_ask_before_update not found')

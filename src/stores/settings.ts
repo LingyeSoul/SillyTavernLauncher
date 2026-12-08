@@ -65,6 +65,10 @@ export interface SettingsSnapshot {
   hostWhitelistEnabled: boolean
   unifiedWhitelist: boolean
   privateAddressWhitelistEnabled: boolean
+  /** 客户端扩展自动更新（config.yaml extensions.autoUpdate） */
+  extensionsAutoUpdate: boolean
+  /** 服务端插件自动更新（config.yaml enableServerPluginsAutoUpdate） */
+  serverPluginsAutoUpdate: boolean
 }
 
 // —— 终端字体设置域 ——
@@ -137,6 +141,8 @@ export function readSettings(): SettingsSnapshot {
     hostWhitelistEnabled: st.hostWhitelistEnabled,
     unifiedWhitelist: st.unifiedWhitelist,
     privateAddressWhitelistEnabled: st.privateAddressWhitelistEnabled,
+    extensionsAutoUpdate: st.extensionsAutoUpdate,
+    serverPluginsAutoUpdate: st.serverPluginsAutoUpdate,
   }
 }
 
@@ -239,6 +245,8 @@ export const useSettings = create<SettingsState>((set) => ({
       hostWhitelistEnabled: null,
       unifiedWhitelist: null,
       privateAddressWhitelistEnabled: null,
+      extensionsAutoUpdate: null,
+      serverPluginsAutoUpdate: null,
     }
     for (const [field, configKey] of Object.entries(keyMap)) {
       const value = patch[field as keyof SettingsSnapshot]
